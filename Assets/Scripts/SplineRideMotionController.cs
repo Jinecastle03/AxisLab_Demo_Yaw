@@ -23,7 +23,7 @@ public class SplineRideMotionController : MonoBehaviour
     public SplineRideSectionProfile sectionProfile;
 
     [Header("Playback")]
-    public bool playAutomatically = true;
+    public bool startOnPlay = false;
     public bool loop = false;
 
     [Header("Hybrid Speed")]
@@ -131,6 +131,8 @@ public class SplineRideMotionController : MonoBehaviour
     private float pendingPoseNormalizedTime;
     private float pendingPoseDeltaTime;
     private Transform runtimePoseRoot;
+    private bool isRidePlaying;
+    private bool runtimePlaybackInitialized;
 
     private void Update()
     {
@@ -158,7 +160,10 @@ public class SplineRideMotionController : MonoBehaviour
             return;
         }
 
-        if (!playAutomatically) return;
+        InitializeRuntimePlaybackIfNeeded();
+
+        if (!isRidePlaying)
+            return;
 
         float normalizedDelta = GetHybridProgressDelta(Time.deltaTime);
 
@@ -184,12 +189,60 @@ public class SplineRideMotionController : MonoBehaviour
             FlushQueuedPose();
     }
 
+    public void PlayRide()
+    {
+        if (Application.isPlaying)
+            InitializeRuntimePlaybackIfNeeded();
+
+        isRidePlaying = true;
+    }
+
+    public void PauseRide()
+    {
+        isRidePlaying = false;
+    }
+
+    public void ResetRide()
+    {
+        if (Application.isPlaying)
+        {
+            ResetPlaybackState();
+            QueuePose(0f, 0f);
+            if (!applyPoseInLateUpdate)
+                FlushQueuedPose();
+            return;
+        }
+
+        previewNormalizedTime = 0f;
+        currentNormalizedTime = 0f;
+        currentSpeed = previewHybridSpeed;
+        currentTargetSpeed = previewHybridSpeed;
+        currentWorldSpeed = 0f;
+        launchPhase = LaunchPhase.None;
+        postDropReleaseTimer = 0f;
+        QueuePose(0f, 0f);
+        FlushQueuedPose();
+    }
+
     private void LateUpdate()
     {
         if (!Application.isPlaying || !applyPoseInLateUpdate)
             return;
 
         FlushQueuedPose();
+    }
+
+    private void InitializeRuntimePlaybackIfNeeded()
+    {
+        if (runtimePlaybackInitialized)
+            return;
+
+        runtimePlaybackInitialized = true;
+        ResetPlaybackState();
+        QueuePose(0f, 0f);
+        if (!applyPoseInLateUpdate)
+            FlushQueuedPose();
+        isRidePlaying = startOnPlay;
     }
 
     public SplineRideSamplingUtility.FrameSample EvaluateCurrentFrame()
@@ -555,6 +608,41 @@ public class SplineRideMotionController : MonoBehaviour
         return frames[^1].distance > 0f ? frames[^1].distance : 0f;
     }
 
+    private void ResetPlaybackState()
+    {
+        isRidePlaying = false;
+        currentNormalizedTime = 0f;
+        currentSection = SplineRideSectionProfile.RideSection.None;
+        currentSectionProgress = 0f;
+        currentYawDegreesPerSecond = 0f;
+        currentRollDegreesPerSecond = 0f;
+        currentPitchDegreesPerSecond = 0f;
+        currentWorldSpeed = 0f;
+        currentTargetSpeed = previewHybridSpeed;
+        currentSpeed = previewHybridSpeed;
+        approximateSplineLength = 0f;
+        launchPhase = LaunchPhase.None;
+        launchPhaseTimer = 0f;
+        countdownBeepsRemaining = 0;
+        countdownPulseSerial = 0;
+        lastCountdownPulseNumber = 0;
+        nextCountdownBeepTime = 0f;
+        initialCountdownBeeps = 0;
+        postDropReleaseTimer = 0f;
+        previousPosition = Vector3.zero;
+        previousFlatForward = Vector3.forward;
+        previousBaseUp = Vector3.up;
+        lastSampledBaseUp = Vector3.up;
+        previousRotation = Quaternion.identity;
+        hasPreviousPose = false;
+        hasPendingPose = false;
+        pendingPoseNormalizedTime = 0f;
+        pendingPoseDeltaTime = 0f;
+
+        if (launchAudioSource != null)
+            launchAudioSource.Stop();
+    }
+
     private void ApplyPose(float normalizedTime, float deltaTime)
     {
         if (riderRoot == null)
@@ -799,5 +887,7 @@ public class SplineRideMotionController : MonoBehaviour
     private void OnDisable()
     {
         hasPendingPose = false;
+        isRidePlaying = false;
+        runtimePlaybackInitialized = false;
     }
 }

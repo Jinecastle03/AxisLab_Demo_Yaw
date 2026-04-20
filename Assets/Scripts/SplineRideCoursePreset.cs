@@ -16,7 +16,7 @@ public class SplineRideCoursePreset : MonoBehaviour
         ThreeActShowcase60s
     }
 
-    [System.Serializable]
+    [Serializable]
     private struct BrokenTangentSetup
     {
         public int index;
@@ -86,13 +86,14 @@ public class SplineRideCoursePreset : MonoBehaviour
         if (profile != null)
         {
             profile.ApplyRollPitchShowcaseDefaults();
-            
-            // 트랙 뒤집힘 방지용 (정확히 3바퀴 세팅 유지)
+
             if (profile.rollZones != null && profile.rollZones.Count > 0)
-            {
-                profile.rollZones[0].totalRollDegrees = 1130f;
-            }
+                profile.rollZones[0].totalRollDegrees = 1080f;
         }
+
+        SplineRideHapticCueController hapticCueController = GetComponent<SplineRideHapticCueController>();
+        if (hapticCueController != null)
+            hapticCueController.ApplyShowcaseDefaults();
     }
 
     private List<Vector3> BuildThreeActShowcasePoints()
@@ -102,26 +103,23 @@ public class SplineRideCoursePreset : MonoBehaviour
         Vector3[] yawEntry =
         {
             new(-320f, 10f, 0f),
-            new(-308f, 11f, -2f),
-            new(-294f, 12f, 4f)
+            new(-304f, 11f, -14f),
+            new(-272f, 12f, -34f)
         };
 
-        const float yawLoopRadiusX = 30f;
-        const float yawLoopRadiusZ = 48f;
-        const float yawLoopGapX = 56f;
-        const float yawLoopRiseY = 4f;
+        const float yawLoopRadius = 42f;
         float[] yawLoopCentersX =
         {
-            -238f,
-            -106f,
-            26f
+            -224f,
+            -76f,
+            72f
         };
 
         Vector3[] yawExit =
         {
-            new(112f, 18f, -10f),
-            new(198f, 20f, 18f),
-            new(292f, 18f, -16f),
+            new(136f, 18f, -30f),
+            new(216f, 20f, 20f),
+            new(304f, 18f, -18f),
             new(382f, 16f, 8f)
         };
 
@@ -133,92 +131,73 @@ public class SplineRideCoursePreset : MonoBehaviour
             new(714f, 20f, 20f),
             new(802f, 16f, -18f),
             new(886f, 12f, 10f),
-            new(948f, 10f, 0f) // Yaw, Roll 구간이 Z=0에서 깔끔하게 끝납니다.
+            new(948f, 10f, 0f)
         };
 
         AppendPoints(points, yawEntry);
 
         for (int i = 0; i < yawLoopCentersX.Length; i++)
         {
-            float baseY = 12f + i * 1.6f;
-            float entryX = yawLoopCentersX[i] - yawLoopRadiusX - yawLoopGapX * 0.5f;
+            float baseY = 12f + i * 1.5f;
+            Vector3 loopStart = new(yawLoopCentersX[i], baseY, -yawLoopRadius);
 
             if (i > 0)
             {
-                float previousExitX = yawLoopCentersX[i - 1] - yawLoopRadiusX + yawLoopGapX * 0.5f;
-                AddPoint(points, new Vector3(Mathf.Lerp(previousExitX, entryX, 0.45f), baseY + 1.2f, 0f));
+                float previousBaseY = 12f + (i - 1) * 1.5f;
+                Vector3 previousLoopExit = new(yawLoopCentersX[i - 1], previousBaseY, -yawLoopRadius);
+                AddPoint(points, Vector3.Lerp(previousLoopExit, loopStart, 0.5f) + new Vector3(0f, 0.8f, 0f));
             }
 
-            AddPoint(points, new Vector3(entryX, baseY, 0f));
-            AppendHorizontalYawLoop(
-                points,
-                yawLoopCentersX[i],
-                baseY,
-                0f,
-                yawLoopRadiusX,
-                yawLoopRadiusZ,
-                18,
-                yawLoopGapX,
-                yawLoopRiseY);
+            AddPoint(points, loopStart);
+            AppendHorizontalYawLoop(points, yawLoopCentersX[i], baseY, 0f, yawLoopRadius, 24);
         }
 
         AppendPoints(points, yawExit);
         AppendPoints(points, rollSection);
 
         const float loopBottomY = 10f;
-        const float loopWorldRadiusX = 6.5f;
-        const float loopWorldRadiusY = 2.2f;
-        const float loopWorldGap = 1.5f;
-        
+        const float loopWorldRadiusX = 16f;
+        const float loopWorldRadiusY = 9.5f;
+        const float pitchLoopGapWorld = 4f;
+        const int pitchLoopCount = 3;
+
         float loopRadiusX = loopWorldRadiusX / Mathf.Max(0.001f, horizontalScale);
         float loopRadiusY = loopWorldRadiusY / Mathf.Max(0.001f, verticalScale);
-        float loopSpacingX = (loopWorldRadiusX * 2f + loopWorldGap) / Mathf.Max(0.001f, horizontalScale);
-        
-        // [핵심 변경] Z축으로 비틀지 않고, 진입/진출 시 X축을 벌려주어(Teardrop 모양) 겹침을 방지합니다.
-        const float loopGapX = 4.5f; 
-        
-        float[] loopCentersX =
+        float pitchLoopSpacingX = (loopWorldRadiusX * 2f + pitchLoopGapWorld) / Mathf.Max(0.001f, horizontalScale);
+        const float constantZ = 0f;
+        const float firstPitchLoopCenterX = 1038f;
+
+        Vector3[] pitchEntry =
         {
-            994f,
-            994f + loopSpacingX,
-            994f + loopSpacingX * 2f,
-            994f + loopSpacingX * 3f,
-            994f + loopSpacingX * 4f,
-            994f + loopSpacingX * 5f
+            new(976f, loopBottomY, constantZ),
+            new(1012f, loopBottomY, constantZ),
+            new(firstPitchLoopCenterX, loopBottomY, constantZ)
         };
 
-        // Z값을 완전히 고정합니다 (순수 2D 평면 보장 -> Twist 현상 0%)
-        float constantZ = 0f;
+        AppendPoints(points, pitchEntry);
 
-        for (int i = 0; i < loopCentersX.Length; i++)
+        // Keep the pitch element in a strict 2D plane so the track frame does not twist.
+        for (int i = 0; i < pitchLoopCount; i++)
         {
-            float entryX = loopCentersX[i] - loopGapX * 0.5f;
+            float loopCenterX = firstPitchLoopCenterX + pitchLoopSpacingX * i;
+            AppendVerticalLoop(points, loopCenterX, loopBottomY + loopRadiusY, constantZ, loopRadiusX, loopRadiusY, 28);
 
-            if (i == 0)
-            {
-                AddPoint(points, new Vector3(Mathf.Lerp(948f, entryX, 0.4f), loopBottomY, constantZ));
-                AddPoint(points, new Vector3(Mathf.Lerp(948f, entryX, 0.8f), loopBottomY, constantZ));
-                AddPoint(points, new Vector3(entryX, loopBottomY, constantZ));
-            }
-            else
-            {
-                float prevExitX = loopCentersX[i - 1] + loopGapX * 0.5f;
-                float connectorX = Mathf.Lerp(prevExitX, entryX, 0.5f);
-                AddPoint(points, new Vector3(connectorX, loopBottomY + 0.1f, constantZ));
-                AddPoint(points, new Vector3(entryX, loopBottomY, constantZ));
-            }
+            if (i >= pitchLoopCount - 1)
+                continue;
 
-            // X축 드리프트가 적용된 완벽한 2D 수직 루프 생성
-            AppendVerticalLoop(points, loopCentersX[i], loopBottomY + loopRadiusY, constantZ, loopRadiusX, loopRadiusY, 20, loopGapX);
+            float nextLoopCenterX = firstPitchLoopCenterX + pitchLoopSpacingX * (i + 1);
+            AddPoint(points, new Vector3(Mathf.Lerp(loopCenterX, nextLoopCenterX, 0.5f), loopBottomY, constantZ));
+            AddPoint(points, new Vector3(nextLoopCenterX, loopBottomY, constantZ));
         }
+
+        float finalPitchLoopCenterX = firstPitchLoopCenterX + pitchLoopSpacingX * (pitchLoopCount - 1);
 
         Vector3[] exitSection =
         {
-            new(1208f, 12f, constantZ),         
-            new(1300f, 16f, constantZ - 10f),   
-            new(1414f, 18f, 36f),
-            new(1544f, 14f, -18f),
-            new(1688f, 10f, 0f)
+            new(finalPitchLoopCenterX + 72f, loopBottomY, constantZ),
+            new(finalPitchLoopCenterX + 184f, loopBottomY, constantZ),
+            new(finalPitchLoopCenterX + 288f, loopBottomY, constantZ),
+            new(1688f, loopBottomY, constantZ)
         };
 
         AppendPoints(points, exitSection);
@@ -254,30 +233,25 @@ public class SplineRideCoursePreset : MonoBehaviour
             AddPoint(destination, source[i]);
     }
 
-    // [핵심 변경] Z축 이동을 제거하고, 대신 열린 간격(openGapX)만큼 X축으로 부드럽게 밀어줍니다.
     private static void AppendHorizontalYawLoop(
         List<Vector3> destination,
         float centerX,
         float baseY,
         float centerZ,
-        float radiusX,
-        float radiusZ,
-        int steps,
-        float openGapX,
-        float riseY)
+        float radius,
+        int steps)
     {
         int sampleCount = Mathf.Max(10, steps);
 
         for (int i = 1; i <= sampleCount; i++)
         {
             float t = i / (float)sampleCount;
-            float angle = Mathf.Lerp(180f, -180f, t) * Mathf.Deg2Rad;
-            float driftX = Mathf.Lerp(-openGapX * 0.5f, openGapX * 0.5f, t);
+            float angle = Mathf.Lerp(-90f, 270f, t) * Mathf.Deg2Rad;
 
             Vector3 point = new(
-                centerX + driftX + Mathf.Cos(angle) * radiusX,
-                baseY + riseY * t,
-                centerZ + Mathf.Sin(angle) * radiusZ);
+                centerX + Mathf.Cos(angle) * radius,
+                baseY,
+                centerZ + Mathf.Sin(angle) * radius);
 
             AddPoint(destination, point);
         }
@@ -287,26 +261,22 @@ public class SplineRideCoursePreset : MonoBehaviour
         List<Vector3> destination,
         float centerX,
         float centerY,
-        float z,           // Z는 고정됩니다.
+        float z,
         float radiusX,
         float radiusY,
-        int steps,
-        float openGapX)    // 진입과 진출 사이의 X축 간격
+        int steps)
     {
         int sampleCount = Mathf.Max(8, steps);
-        
-        for (int i = 1; i <= sampleCount; i++) 
+
+        for (int i = 1; i <= sampleCount; i++)
         {
             float t = i / (float)sampleCount;
             float angle = Mathf.Lerp(-90f, 270f, t) * Mathf.Deg2Rad;
-            
-            // 시간에 따라 -openGapX/2 에서 +openGapX/2 로 X좌표 이동
-            float driftX = Mathf.Lerp(-openGapX * 0.5f, openGapX * 0.5f, t);
 
             Vector3 point = new(
-                centerX + driftX + Mathf.Cos(angle) * radiusX,
+                centerX + Mathf.Cos(angle) * radiusX,
                 centerY + Mathf.Sin(angle) * radiusY,
-                z); // 순수 2D (Twist 원천 차단)
+                z);
 
             AddPoint(destination, point);
         }
