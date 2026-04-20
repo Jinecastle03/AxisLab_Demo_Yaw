@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using UnityEngine;
+using UnityEngine.Serialization;
 
 [ExecuteAlways]
 public class SplineRideHapticCueController : MonoBehaviour
@@ -10,6 +11,13 @@ public class SplineRideHapticCueController : MonoBehaviour
         None,
         VestibularOpposeMatched,
         VisualReinforceDouble
+    }
+
+    public enum CueAxis
+    {
+        Yaw,
+        Roll,
+        Pitch
     }
 
     [Serializable]
@@ -27,12 +35,22 @@ public class SplineRideHapticCueController : MonoBehaviour
     [Header("Cue Logic")]
     public CueMode defaultMode = CueMode.VestibularOpposeMatched;
     public List<CueZone> cueZones = new();
-    [Min(0f)] public float turnEpisodeEnterYaw = 8f;
-    [Min(0f)] public float turnEpisodeExitYaw = 3f;
-    [Min(0f)] public float turnEpisodeExitDelay = 0.35f;
-    [Min(1f)] public float maxReferenceYawSpeed = 120f;
-    [Min(0f)] public float minimumEpisodeCueSpeed = 12f;
-    [Min(0.001f)] public float visualYawFilterTime = 0.08f;
+    [FormerlySerializedAs("turnEpisodeEnterYaw")]
+    [Min(0f)] public float turnEpisodeEnterSpeed = 6f;
+    [FormerlySerializedAs("turnEpisodeExitYaw")]
+    [Min(0f)] public float turnEpisodeExitSpeed = 2f;
+    [Min(0f)] public float turnEpisodeExitDelay = 0.55f;
+    [FormerlySerializedAs("maxReferenceYawSpeed")]
+    [Min(1f)] public float maxReferenceAngularSpeed = 120f;
+    [Min(0f)] public float minimumEpisodeCueSpeed = 10f;
+    [FormerlySerializedAs("visualYawFilterTime")]
+    [Min(0.001f)] public float visualAxisFilterTime = 0.12f;
+    [Min(0f)] public float axisSwitchBiasDegPerSec = 10f;
+
+    [Header("Section Assist")]
+    [Min(0f)] public float pitchSectionAxisBoostDegPerSec = 60f;
+    [Min(1f)] public float pitchSectionCueSpeedMultiplier = 2.8f;
+    [Range(0.1f, 1f)] public float pitchSectionGateThresholdScale = 0.22f;
 
     [Header("Dynamics")]
     [Min(0.001f)] public float attackTime = 0.045f;
@@ -46,12 +64,22 @@ public class SplineRideHapticCueController : MonoBehaviour
 
     [Header("Read Only")]
     public CueMode activeMode;
+    public CueAxis activeAxis;
+    [FormerlySerializedAs("visualYawDegreesPerSecond")]
+    public float visualAxisDegreesPerSecond;
+    [FormerlySerializedAs("filteredVisualYawDegreesPerSecond")]
+    public float filteredVisualAxisDegreesPerSecond;
     public float visualYawDegreesPerSecond;
+    public float visualRollDegreesPerSecond;
+    public float visualPitchDegreesPerSecond;
     public float filteredVisualYawDegreesPerSecond;
+    public float filteredVisualRollDegreesPerSecond;
+    public float filteredVisualPitchDegreesPerSecond;
     public bool cueGateOpen;
     public float straightExitTimer;
     public bool signFlipHolding;
     public float cueDirectionSign;
+    public float cueDegreesPerSecond;
     public float cueYawDegreesPerSecond;
     [Range(0f, 1f)] public float cueNormalizedIntensity;
     public string cueLabel;
@@ -70,39 +98,46 @@ public class SplineRideHapticCueController : MonoBehaviour
         if (dt <= 0f)
             dt = 0.016f;
 
-        visualYawDegreesPerSecond = rideMotion.currentYawDegreesPerSecond;
-        float visualBlend = 1f - Mathf.Exp(-dt / Mathf.Max(0.001f, visualYawFilterTime));
-        filteredVisualYawDegreesPerSecond = Mathf.Lerp(filteredVisualYawDegreesPerSecond, visualYawDegreesPerSecond, visualBlend);
+        UpdateFilteredAxisSpeeds(dt);
+
+        CueAxis resolvedAxis = ResolveAxis();
+        activeAxis = resolvedAxis;
+        visualAxisDegreesPerSecond = GetVisualAxisSpeed(resolvedAxis);
+        filteredVisualAxisDegreesPerSecond = GetFilteredAxisSpeed(resolvedAxis);
 
         CueMode resolvedMode = ResolveMode(rideMotion.currentNormalizedTime, out float intensityMultiplier);
         activeMode = resolvedMode;
 
-        float absFilteredYaw = Mathf.Abs(filteredVisualYawDegreesPerSecond);
-        UpdateTurnEpisodeState(resolvedMode, absFilteredYaw, dt);
+        float absFilteredSpeed = Mathf.Abs(filteredVisualAxisDegreesPerSecond);
+        UpdateTurnEpisodeState(resolvedMode, absFilteredSpeed, dt);
 
         float desiredDirectionSign = 0f;
         float desiredCueSpeed = 0f;
-        cueLabel = "NH";
+        cueLabel = GetAxisLabel(resolvedAxis) + "-NH";
 
         if (cueGateOpen)
         {
+            float cueSpeedMultiplier = IsPitchSectionActive() && resolvedAxis == CueAxis.Pitch
+                ? pitchSectionCueSpeedMultiplier
+                : 1f;
+
             switch (resolvedMode)
             {
                 case CueMode.VestibularOpposeMatched:
-                    desiredDirectionSign = -ResolveStableSign(filteredVisualYawDegreesPerSecond, currentSignedCueSpeed);
-                    desiredCueSpeed = Mathf.Max(minimumEpisodeCueSpeed, absFilteredYaw);
-                    cueLabel = "VO-1";
+                    desiredDirectionSign = -ResolveStableSign(filteredVisualAxisDegreesPerSecond, currentSignedCueSpeed);
+                    desiredCueSpeed = Mathf.Max(minimumEpisodeCueSpeed, absFilteredSpeed * cueSpeedMultiplier);
+                    cueLabel = GetAxisLabel(resolvedAxis) + "-VO";
                     break;
 
                 case CueMode.VisualReinforceDouble:
-                    desiredDirectionSign = ResolveStableSign(filteredVisualYawDegreesPerSecond, currentSignedCueSpeed);
-                    desiredCueSpeed = Mathf.Max(minimumEpisodeCueSpeed, absFilteredYaw * 2f);
-                    cueLabel = "VS-2";
+                    desiredDirectionSign = ResolveStableSign(filteredVisualAxisDegreesPerSecond, currentSignedCueSpeed);
+                    desiredCueSpeed = Mathf.Max(minimumEpisodeCueSpeed, absFilteredSpeed * 2f * cueSpeedMultiplier);
+                    cueLabel = GetAxisLabel(resolvedAxis) + "-VR";
                     break;
             }
         }
 
-        desiredCueSpeed = Mathf.Clamp(desiredCueSpeed, 0f, maxReferenceYawSpeed);
+        desiredCueSpeed = Mathf.Clamp(desiredCueSpeed, 0f, maxReferenceAngularSpeed);
         float currentDirectionSign = Mathf.Abs(currentSignedCueSpeed) > 0.001f ? Mathf.Sign(currentSignedCueSpeed) : 0f;
         bool wantsDirectionFlip =
             desiredCueSpeed > 0.001f &&
@@ -120,10 +155,9 @@ public class SplineRideHapticCueController : MonoBehaviour
 
             if (flipHoldTimer < signFlipHoldTime)
             {
-                float releaseTarget = 0f;
                 float scaledReleaseTime = releaseTime / Mathf.Max(0.01f, signFlipReleaseScale);
-                currentSignedCueSpeed = DampSigned(currentSignedCueSpeed, releaseTarget, attackTime, scaledReleaseTime, dt);
-                FinalizeReadOnly(intensityMultiplier);
+                currentSignedCueSpeed = DampSigned(currentSignedCueSpeed, 0f, attackTime, scaledReleaseTime, dt);
+                FinalizeReadOnly(intensityMultiplier, resolvedAxis);
                 return;
             }
 
@@ -151,17 +185,99 @@ public class SplineRideHapticCueController : MonoBehaviour
         }
 
         currentSignedCueSpeed = DampSigned(currentSignedCueSpeed, targetSignedCueSpeed, attackTime, releaseTime, dt);
-        FinalizeReadOnly(intensityMultiplier);
+        FinalizeReadOnly(intensityMultiplier, resolvedAxis);
     }
 
-    private void FinalizeReadOnly(float intensityMultiplier)
+    private void UpdateFilteredAxisSpeeds(float dt)
     {
-        cueYawDegreesPerSecond = Mathf.Abs(currentSignedCueSpeed);
-        cueDirectionSign = cueYawDegreesPerSecond > 0.001f ? Mathf.Sign(currentSignedCueSpeed) : 0f;
+        visualYawDegreesPerSecond = rideMotion.currentYawDegreesPerSecond;
+        visualRollDegreesPerSecond = rideMotion.currentRollDegreesPerSecond;
+        visualPitchDegreesPerSecond = rideMotion.currentPitchDegreesPerSecond;
 
-        float targetIntensity = cueYawDegreesPerSecond <= 0.001f
+        float visualBlend = 1f - Mathf.Exp(-dt / Mathf.Max(0.001f, visualAxisFilterTime));
+        filteredVisualYawDegreesPerSecond = Mathf.Lerp(filteredVisualYawDegreesPerSecond, visualYawDegreesPerSecond, visualBlend);
+        filteredVisualRollDegreesPerSecond = Mathf.Lerp(filteredVisualRollDegreesPerSecond, visualRollDegreesPerSecond, visualBlend);
+        filteredVisualPitchDegreesPerSecond = Mathf.Lerp(filteredVisualPitchDegreesPerSecond, visualPitchDegreesPerSecond, visualBlend);
+    }
+
+    private CueAxis ResolveAxis()
+    {
+        float yawAbs = Mathf.Abs(filteredVisualYawDegreesPerSecond);
+        float rollAbs = Mathf.Abs(filteredVisualRollDegreesPerSecond);
+        float pitchAbs = Mathf.Abs(filteredVisualPitchDegreesPerSecond);
+        if (IsPitchSectionActive())
+            pitchAbs += pitchSectionAxisBoostDegPerSec;
+
+        CueAxis bestAxis = activeAxis;
+        float bestMagnitude = GetSelectionMagnitude(bestAxis);
+
+        if (bestMagnitude <= 0.001f)
+        {
+            bestAxis = CueAxis.Yaw;
+            bestMagnitude = yawAbs;
+        }
+
+        TryPromoteAxis(CueAxis.Yaw, yawAbs, ref bestAxis, ref bestMagnitude);
+        TryPromoteAxis(CueAxis.Roll, rollAbs, ref bestAxis, ref bestMagnitude);
+        TryPromoteAxis(CueAxis.Pitch, pitchAbs, ref bestAxis, ref bestMagnitude);
+
+        return bestAxis;
+    }
+
+    private void TryPromoteAxis(CueAxis candidateAxis, float candidateMagnitude, ref CueAxis bestAxis, ref float bestMagnitude)
+    {
+        bool isCurrentAxis = candidateAxis == bestAxis;
+        float threshold = isCurrentAxis ? bestMagnitude : bestMagnitude + axisSwitchBiasDegPerSec;
+        if (candidateMagnitude > threshold)
+        {
+            bestAxis = candidateAxis;
+            bestMagnitude = candidateMagnitude;
+        }
+    }
+
+    private float GetFilteredAxisMagnitude(CueAxis axis)
+    {
+        return Mathf.Abs(GetFilteredAxisSpeed(axis));
+    }
+
+    private float GetSelectionMagnitude(CueAxis axis)
+    {
+        float magnitude = GetFilteredAxisMagnitude(axis);
+        if (axis == CueAxis.Pitch && IsPitchSectionActive())
+            magnitude += pitchSectionAxisBoostDegPerSec;
+
+        return magnitude;
+    }
+
+    private float GetVisualAxisSpeed(CueAxis axis)
+    {
+        return axis switch
+        {
+            CueAxis.Roll => visualRollDegreesPerSecond,
+            CueAxis.Pitch => visualPitchDegreesPerSecond,
+            _ => visualYawDegreesPerSecond
+        };
+    }
+
+    private float GetFilteredAxisSpeed(CueAxis axis)
+    {
+        return axis switch
+        {
+            CueAxis.Roll => filteredVisualRollDegreesPerSecond,
+            CueAxis.Pitch => filteredVisualPitchDegreesPerSecond,
+            _ => filteredVisualYawDegreesPerSecond
+        };
+    }
+
+    private void FinalizeReadOnly(float intensityMultiplier, CueAxis axis)
+    {
+        cueDegreesPerSecond = Mathf.Abs(currentSignedCueSpeed);
+        cueYawDegreesPerSecond = cueDegreesPerSecond;
+        cueDirectionSign = cueDegreesPerSecond > 0.001f ? Mathf.Sign(currentSignedCueSpeed) : 0f;
+
+        float targetIntensity = cueDegreesPerSecond <= 0.001f
             ? 0f
-            : Mathf.InverseLerp(turnEpisodeExitYaw, maxReferenceYawSpeed, cueYawDegreesPerSecond);
+            : Mathf.InverseLerp(turnEpisodeExitSpeed, maxReferenceAngularSpeed, cueDegreesPerSecond);
 
         if (targetIntensity > 0f)
         {
@@ -172,10 +288,10 @@ public class SplineRideHapticCueController : MonoBehaviour
 
         cueNormalizedIntensity = Mathf.Clamp01(targetIntensity);
         if (cueDirectionSign == 0f)
-            cueLabel = "NH";
+            cueLabel = GetAxisLabel(axis) + "-NH";
     }
 
-    private void UpdateTurnEpisodeState(CueMode resolvedMode, float absFilteredYaw, float dt)
+    private void UpdateTurnEpisodeState(CueMode resolvedMode, float absFilteredSpeed, float dt)
     {
         if (resolvedMode == CueMode.None)
         {
@@ -184,29 +300,34 @@ public class SplineRideHapticCueController : MonoBehaviour
             return;
         }
 
+        float enterThreshold = turnEpisodeEnterSpeed;
+        float exitThreshold = turnEpisodeExitSpeed;
+        if (IsPitchSectionActive())
+        {
+            enterThreshold *= pitchSectionGateThresholdScale;
+            exitThreshold *= pitchSectionGateThresholdScale;
+        }
+
         if (!cueGateOpen)
         {
-            if (absFilteredYaw >= turnEpisodeEnterYaw)
+            if (absFilteredSpeed >= enterThreshold)
             {
                 cueGateOpen = true;
                 straightExitTimer = 0f;
             }
         }
-        else
+        else if (absFilteredSpeed <= exitThreshold)
         {
-            if (absFilteredYaw <= turnEpisodeExitYaw)
+            straightExitTimer += dt;
+            if (straightExitTimer >= turnEpisodeExitDelay)
             {
-                straightExitTimer += dt;
-                if (straightExitTimer >= turnEpisodeExitDelay)
-                {
-                    cueGateOpen = false;
-                    straightExitTimer = 0f;
-                }
-            }
-            else
-            {
+                cueGateOpen = false;
                 straightExitTimer = 0f;
             }
+        }
+        else
+        {
+            straightExitTimer = 0f;
         }
     }
 
@@ -247,18 +368,37 @@ public class SplineRideHapticCueController : MonoBehaviour
         return 0f;
     }
 
+    private static string GetAxisLabel(CueAxis axis)
+    {
+        return axis switch
+        {
+            CueAxis.Roll => "R",
+            CueAxis.Pitch => "P",
+            _ => "Y"
+        };
+    }
+
+    private bool IsPitchSectionActive()
+    {
+        return rideMotion != null && rideMotion.currentSection == SplineRideSectionProfile.RideSection.Pitch;
+    }
+
     private void OnValidate()
     {
-        turnEpisodeEnterYaw = Mathf.Max(0f, turnEpisodeEnterYaw);
-        turnEpisodeExitYaw = Mathf.Clamp(turnEpisodeExitYaw, 0f, turnEpisodeEnterYaw);
+        turnEpisodeEnterSpeed = Mathf.Max(0f, turnEpisodeEnterSpeed);
+        turnEpisodeExitSpeed = Mathf.Clamp(turnEpisodeExitSpeed, 0f, turnEpisodeEnterSpeed);
         turnEpisodeExitDelay = Mathf.Max(0f, turnEpisodeExitDelay);
-        visualYawFilterTime = Mathf.Max(0.001f, visualYawFilterTime);
+        visualAxisFilterTime = Mathf.Max(0.001f, visualAxisFilterTime);
+        axisSwitchBiasDegPerSec = Mathf.Max(0f, axisSwitchBiasDegPerSec);
+        pitchSectionAxisBoostDegPerSec = Mathf.Max(0f, pitchSectionAxisBoostDegPerSec);
+        pitchSectionCueSpeedMultiplier = Mathf.Max(1f, pitchSectionCueSpeedMultiplier);
+        pitchSectionGateThresholdScale = Mathf.Clamp(pitchSectionGateThresholdScale, 0.1f, 1f);
         attackTime = Mathf.Max(0.001f, attackTime);
         releaseTime = Mathf.Max(0.001f, releaseTime);
         signFlipHoldTime = Mathf.Max(0f, signFlipHoldTime);
         signFlipReleaseScale = Mathf.Max(0.01f, signFlipReleaseScale);
         minimumEpisodeCueSpeed = Mathf.Max(0f, minimumEpisodeCueSpeed);
-        maxReferenceYawSpeed = Mathf.Max(1f, maxReferenceYawSpeed);
+        maxReferenceAngularSpeed = Mathf.Max(1f, maxReferenceAngularSpeed);
         intensityGamma = Mathf.Max(0.01f, intensityGamma);
     }
 }

@@ -46,6 +46,7 @@ public static class SplineRideSamplingUtility
 
         Vector3 previousPosition = Vector3.zero;
         Vector3 previousForward = splineContainer.transform.forward;
+        Vector3 previousUp = splineContainer.transform.up;
         float accumulatedDistance = 0f;
 
         for (int i = 0; i < sampleCount; i++)
@@ -53,7 +54,7 @@ public static class SplineRideSamplingUtility
             float denominator = isClosed ? sampleCount : sampleCount - 1;
             float t = denominator <= 0f ? 0f : i / denominator;
 
-            FrameSample sample = EvaluateFrame(splineContainer, t, 0.001f, previousForward);
+            FrameSample sample = EvaluateFrame(splineContainer, t, 0.001f, previousForward, previousUp);
 
             float stepDistance = i > 0 ? Vector3.Distance(previousPosition, sample.position) : 0f;
             if (i > 0)
@@ -90,6 +91,7 @@ public static class SplineRideSamplingUtility
             samples.Add(sample);
             previousPosition = sample.position;
             previousForward = sample.forward;
+            previousUp = sample.up;
         }
 
         return samples;
@@ -97,10 +99,29 @@ public static class SplineRideSamplingUtility
 
     public static FrameSample EvaluateFrame(SplineContainer splineContainer, float t, Vector3 fallbackForward)
     {
-        return EvaluateFrame(splineContainer, t, 0.001f, fallbackForward);
+        return EvaluateFrame(splineContainer, t, 0.001f, fallbackForward, Vector3.up);
+    }
+
+    public static FrameSample EvaluateFrame(
+        SplineContainer splineContainer,
+        float t,
+        Vector3 fallbackForward,
+        Vector3 fallbackUp)
+    {
+        return EvaluateFrame(splineContainer, t, 0.001f, fallbackForward, fallbackUp);
     }
 
     public static FrameSample EvaluateFrame(SplineContainer splineContainer, float t, float lookAheadT, Vector3 fallbackForward)
+    {
+        return EvaluateFrame(splineContainer, t, lookAheadT, fallbackForward, Vector3.up);
+    }
+
+    public static FrameSample EvaluateFrame(
+        SplineContainer splineContainer,
+        float t,
+        float lookAheadT,
+        Vector3 fallbackForward,
+        Vector3 fallbackUp)
     {
         FrameSample sample = new();
         if (splineContainer == null || splineContainer.Spline == null)
@@ -121,9 +142,23 @@ public static class SplineRideSamplingUtility
         if (forward.sqrMagnitude < 1e-5f)
             forward = fallbackForward.sqrMagnitude > 1e-5f ? fallbackForward.normalized : Vector3.forward;
 
-        Vector3 right = Vector3.Cross(Vector3.up, forward).normalized;
+        Vector3 upSeed = fallbackUp.sqrMagnitude > 1e-5f ? fallbackUp.normalized : Vector3.up;
+        if (Mathf.Abs(Vector3.Dot(upSeed, forward)) > 0.995f)
+        {
+            Vector3 fallbackRight = Vector3.Cross(Vector3.forward, forward);
+            if (fallbackRight.sqrMagnitude < 1e-5f)
+                fallbackRight = Vector3.Cross(Vector3.right, forward);
+
+            upSeed = Vector3.Cross(forward, fallbackRight).normalized;
+        }
+
+        Vector3 right = Vector3.Cross(upSeed, forward).normalized;
         if (right.sqrMagnitude < 1e-5f)
-            right = Vector3.right;
+        {
+            right = Vector3.Cross(Vector3.up, forward).normalized;
+            if (right.sqrMagnitude < 1e-5f)
+                right = Vector3.Cross(Vector3.right, forward).normalized;
+        }
 
         Vector3 up = Vector3.Cross(forward, right).normalized;
 

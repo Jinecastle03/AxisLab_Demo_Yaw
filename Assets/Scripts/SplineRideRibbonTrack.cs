@@ -1,5 +1,6 @@
 using System.Collections.Generic;
 using UnityEngine;
+using UnityEngine.Rendering;
 using UnityEngine.Splines;
 
 [ExecuteAlways]
@@ -8,6 +9,7 @@ public class SplineRideRibbonTrack : MonoBehaviour
 {
     [Header("References")]
     public SplineContainer splineContainer;
+    public SplineRideSectionProfile sectionProfile;
     public MeshFilter meshFilter;
     public MeshRenderer meshRenderer;
     public MeshCollider meshCollider;
@@ -62,6 +64,9 @@ public class SplineRideRibbonTrack : MonoBehaviour
             return;
         }
 
+        if (sectionProfile == null)
+            sectionProfile = GetComponent<SplineRideSectionProfile>();
+
         if (meshFilter == null) meshFilter = GetComponent<MeshFilter>();
         if (meshRenderer == null) meshRenderer = GetComponent<MeshRenderer>();
         if (meshCollider == null) meshCollider = GetComponent<MeshCollider>();
@@ -79,6 +84,24 @@ public class SplineRideRibbonTrack : MonoBehaviour
             });
 
         if (frames.Count < 2) return;
+
+        if (sectionProfile != null)
+        {
+            for (int i = 0; i < frames.Count; i++)
+            {
+                SplineRideSamplingUtility.FrameSample frame = frames[i];
+                float rollDegrees = sectionProfile.EvaluateTrackRollDegrees(frame.t);
+                if (Mathf.Abs(rollDegrees) > 0.001f)
+                {
+                    Quaternion rollRotation = Quaternion.AngleAxis(rollDegrees, frame.forward);
+                    frame.right = rollRotation * frame.right;
+                    frame.up = rollRotation * frame.up;
+                    frame.bankAngle += rollDegrees;
+                }
+
+                frames[i] = frame;
+            }
+        }
 
         List<CrossSection> sections = new(frames.Count);
         foreach (var frame in frames)
@@ -122,6 +145,7 @@ public class SplineRideRibbonTrack : MonoBehaviour
 
         Mesh mesh = new Mesh();
         mesh.name = "SplineRideRibbonTrack";
+        mesh.indexFormat = vertices.Count > 65535 ? IndexFormat.UInt32 : IndexFormat.UInt16;
         mesh.SetVertices(vertices);
         mesh.SetUVs(0, uvs);
         mesh.subMeshCount = 2;
@@ -272,6 +296,8 @@ public class SplineRideRibbonTrack : MonoBehaviour
 
     private void Reset()
     {
+        splineContainer = GetComponent<SplineContainer>();
+        sectionProfile = GetComponent<SplineRideSectionProfile>();
         meshFilter = GetComponent<MeshFilter>();
         meshRenderer = GetComponent<MeshRenderer>();
         meshCollider = GetComponent<MeshCollider>();

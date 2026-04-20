@@ -20,6 +20,7 @@ public class SplineRideMotionController : MonoBehaviour
     [Header("References")]
     public SplineContainer splineContainer;
     public Transform riderRoot;
+    public SplineRideSectionProfile sectionProfile;
 
     [Header("Playback")]
     public bool playAutomatically = true;
@@ -81,8 +82,12 @@ public class SplineRideMotionController : MonoBehaviour
     [Header("Pose")]
     public bool orientToTrack = true;
     public bool applyInEditMode = true;
+    public bool wrapXrRigWithPoseParent = true;
     public Vector3 localPositionOffset;
     public Vector3 localRotationOffset;
+
+    [Header("Motion Emphasis")]
+    [Min(1f)] public float pitchSectionAngularVelocityMultiplier = 2.8f;
 
     [Header("Sampling")]
     [Min(0.0001f)] public float forwardLookAhead = 0.0025f;
@@ -90,9 +95,16 @@ public class SplineRideMotionController : MonoBehaviour
     [Header("Preview")]
     [Range(0f, 1f)] public float previewNormalizedTime;
 
+    [Header("Pose Timing")]
+    public bool applyPoseInLateUpdate = true;
+
     [Header("Read Only")]
     [Range(0f, 1f)] public float currentNormalizedTime;
+    public SplineRideSectionProfile.RideSection currentSection;
+    [Range(0f, 1f)] public float currentSectionProgress;
     public float currentYawDegreesPerSecond;
+    public float currentRollDegreesPerSecond;
+    public float currentPitchDegreesPerSecond;
     public float currentWorldSpeed;
     public float currentTargetSpeed;
     public float approximateSplineLength;
@@ -104,14 +116,31 @@ public class SplineRideMotionController : MonoBehaviour
 
     private Vector3 previousPosition;
     private Vector3 previousFlatForward = Vector3.forward;
+    
+    // [버그 수정] 순수 스플라인 베이스 업 벡터를 분리하여 저장 (무한 회전 피드백 루프 차단)
+    private Vector3 previousBaseUp = Vector3.up;
+    private Vector3 lastSampledBaseUp = Vector3.up;
+
+    private Quaternion previousRotation = Quaternion.identity;
     private bool hasPreviousPose;
     private float currentSpeed;
     private float nextCountdownBeepTime;
     private int initialCountdownBeeps;
     private float postDropReleaseTimer;
+    private bool hasPendingPose;
+    private float pendingPoseNormalizedTime;
+    private float pendingPoseDeltaTime;
+    private Transform runtimePoseRoot;
 
     private void Update()
     {
+        if (splineContainer == null)
+            splineContainer = GetComponent<SplineContainer>();
+        if (sectionProfile == null)
+            sectionProfile = GetComponent<SplineRideSectionProfile>();
+        if (riderRoot == null)
+            riderRoot = transform;
+
         if (splineContainer == null || splineContainer.Spline == null || splineContainer.Spline.Count < 2)
             return;
 
@@ -124,7 +153,8 @@ public class SplineRideMotionController : MonoBehaviour
             currentWorldSpeed = previewHybridSpeed;
             launchPhase = LaunchPhase.None;
             postDropReleaseTimer = 0f;
-            ApplyPose(previewNormalizedTime, 0f);
+            QueuePose(previewNormalizedTime, 0f);
+            FlushQueuedPose();
             return;
         }
 
@@ -139,13 +169,27 @@ public class SplineRideMotionController : MonoBehaviour
         else
             currentNormalizedTime = Mathf.Clamp01(currentNormalizedTime);
 
-        ApplyPose(currentNormalizedTime, Time.deltaTime);
+        QueuePose(currentNormalizedTime, Time.deltaTime);
+
+        if (!applyPoseInLateUpdate)
+            FlushQueuedPose();
     }
 
     public void SetNormalizedTime(float normalizedTime)
     {
         currentNormalizedTime = loop ? Mathf.Repeat(normalizedTime, 1f) : Mathf.Clamp01(normalizedTime);
-        ApplyPose(currentNormalizedTime, 0f);
+        QueuePose(currentNormalizedTime, 0f);
+
+        if (!Application.isPlaying || !applyPoseInLateUpdate)
+            FlushQueuedPose();
+    }
+
+    private void LateUpdate()
+    {
+        if (!Application.isPlaying || !applyPoseInLateUpdate)
+            return;
+
+        FlushQueuedPose();
     }
 
     public SplineRideSamplingUtility.FrameSample EvaluateCurrentFrame()
@@ -158,7 +202,23 @@ public class SplineRideMotionController : MonoBehaviour
         Vector3 fallback = hasPreviousPose && previousFlatForward.sqrMagnitude > 1e-5f
             ? previousFlatForward
             : transform.forward;
-        return SplineRideSamplingUtility.EvaluateFrame(splineContainer, normalizedTime, forwardLookAhead, fallback);
+            
+        // [버그 수정] 이전 프레임의 왜곡된 회전값이 아닌, 순수 스플라인 기준의 업 벡터를 시드로 사용
+        Vector3 fallbackUp = hasPreviousPose && previousBaseUp.sqrMagnitude > 1e-5f
+            ? previousBaseUp
+            : transform.up;
+
+        SplineRideSamplingUtility.FrameSample frame = SplineRideSamplingUtility.EvaluateFrame(
+            splineContainer,
+            normalizedTime,
+            forwardLookAhead,
+            fallback,
+            fallbackUp);
+
+        // 회전 (Roll)이 적용되기 전의 순수 업 벡터를 저장
+        lastSampledBaseUp = frame.up;
+
+        return ApplySectionTrackRoll(frame, normalizedTime);
     }
 
     private float GetHybridProgressDelta(float deltaTime)
@@ -500,19 +560,25 @@ public class SplineRideMotionController : MonoBehaviour
         if (riderRoot == null)
             riderRoot = transform;
 
+        Transform poseTarget = GetPoseTarget();
         SplineRideSamplingUtility.FrameSample frame = EvaluateFrame(normalizedTime);
+        ResolveSectionState(normalizedTime);
         Vector3 worldPosition = frame.position
             + frame.right * localPositionOffset.x
             + frame.up * localPositionOffset.y
             + frame.forward * localPositionOffset.z;
 
-        riderRoot.position = worldPosition;
+        poseTarget.position = worldPosition;
 
         if (orientToTrack)
         {
             Quaternion trackRotation = Quaternion.LookRotation(frame.forward, frame.up);
-            riderRoot.rotation = trackRotation * Quaternion.Euler(localRotationOffset);
+            poseTarget.rotation = trackRotation * Quaternion.Euler(localRotationOffset);
         }
+
+        Quaternion currentRotation = orientToTrack
+            ? poseTarget.rotation
+            : Quaternion.LookRotation(frame.forward, frame.up) * Quaternion.Euler(localRotationOffset);
 
         Vector3 flatForward = Vector3.ProjectOnPlane(frame.forward, Vector3.up).normalized;
 
@@ -525,16 +591,164 @@ public class SplineRideMotionController : MonoBehaviour
                 currentYawDegreesPerSecond = Vector3.SignedAngle(previousFlatForward, flatForward, Vector3.up) / deltaTime;
             else
                 currentYawDegreesPerSecond = 0f;
+
+            Vector3 angularVelocity = GetAngularVelocityDegrees(previousRotation, currentRotation, deltaTime);
+            currentRollDegreesPerSecond = Vector3.Dot(angularVelocity, frame.forward);
+            currentPitchDegreesPerSecond = Vector3.Dot(angularVelocity, frame.right);
+
+            if (currentSection == SplineRideSectionProfile.RideSection.Pitch)
+                currentPitchDegreesPerSecond *= pitchSectionAngularVelocityMultiplier;
         }
         else
         {
             currentWorldSpeed = 0f;
             currentYawDegreesPerSecond = 0f;
+            currentRollDegreesPerSecond = 0f;
+            currentPitchDegreesPerSecond = 0f;
         }
 
         previousPosition = worldPosition;
         previousFlatForward = flatForward.sqrMagnitude > 1e-5f ? flatForward : previousFlatForward;
+        
+        // [버그 수정] 다음 프레임을 위해 저장할 때, 회전이 누적되지 않은 순수 스플라인 방향(lastSampledBaseUp)을 저장
+        previousBaseUp = lastSampledBaseUp.sqrMagnitude > 1e-5f ? lastSampledBaseUp : previousBaseUp;
+        
+        previousRotation = currentRotation;
         hasPreviousPose = true;
+    }
+
+    private Transform GetPoseTarget()
+    {
+        if (riderRoot == null)
+            riderRoot = transform;
+
+        if (!wrapXrRigWithPoseParent || !Application.isPlaying || !ShouldWrapRiderRoot(riderRoot))
+            return riderRoot;
+
+        if (runtimePoseRoot == null)
+            runtimePoseRoot = CreateRuntimePoseRoot(riderRoot);
+
+        return runtimePoseRoot != null ? runtimePoseRoot : riderRoot;
+    }
+
+    private static bool ShouldWrapRiderRoot(Transform target)
+    {
+        if (target == null)
+            return false;
+
+        if (target.name.IndexOf("OVRCameraRig", System.StringComparison.OrdinalIgnoreCase) >= 0)
+            return true;
+
+        if (target.Find("TrackingSpace") != null)
+            return true;
+
+        if (target.Find("TrackingSpace/CenterEyeAnchor") != null)
+            return true;
+
+        Component[] components = target.GetComponents<Component>();
+        for (int i = 0; i < components.Length; i++)
+        {
+            Component component = components[i];
+            if (component == null)
+                continue;
+
+            string typeName = component.GetType().Name;
+            if (typeName.IndexOf("OVRCameraRig", System.StringComparison.OrdinalIgnoreCase) >= 0 ||
+                typeName.IndexOf("XROrigin", System.StringComparison.OrdinalIgnoreCase) >= 0)
+                return true;
+        }
+
+        return false;
+    }
+
+    private static Transform CreateRuntimePoseRoot(Transform target)
+    {
+        Transform originalParent = target.parent;
+        GameObject wrapperObject = new(target.name + "_RidePoseRoot");
+        Transform wrapper = wrapperObject.transform;
+
+        wrapper.SetParent(originalParent, false);
+        wrapper.localPosition = target.localPosition;
+        wrapper.localRotation = target.localRotation;
+        wrapper.localScale = target.localScale;
+
+        target.SetParent(wrapper, false);
+        target.localPosition = Vector3.zero;
+        target.localRotation = Quaternion.identity;
+        target.localScale = Vector3.one;
+
+        return wrapper;
+    }
+
+    private void QueuePose(float normalizedTime, float deltaTime)
+    {
+        pendingPoseNormalizedTime = normalizedTime;
+        pendingPoseDeltaTime = deltaTime;
+        hasPendingPose = true;
+    }
+
+    private void FlushQueuedPose()
+    {
+        if (!hasPendingPose)
+            return;
+
+        hasPendingPose = false;
+        ApplyPose(pendingPoseNormalizedTime, pendingPoseDeltaTime);
+    }
+
+    private SplineRideSamplingUtility.FrameSample ApplySectionTrackRoll(
+        SplineRideSamplingUtility.FrameSample frame,
+        float normalizedTime)
+    {
+        if (sectionProfile == null)
+            return frame;
+
+        float rollDegrees = sectionProfile.EvaluateTrackRollDegrees(normalizedTime);
+        if (Mathf.Abs(rollDegrees) <= 0.001f)
+            return frame;
+
+        Quaternion rollRotation = Quaternion.AngleAxis(rollDegrees, frame.forward);
+        frame.right = rollRotation * frame.right;
+        frame.up = rollRotation * frame.up;
+        frame.bankAngle += rollDegrees;
+        return frame;
+    }
+
+    private void ResolveSectionState(float normalizedTime)
+    {
+        if (sectionProfile == null)
+        {
+            currentSection = SplineRideSectionProfile.RideSection.None;
+            currentSectionProgress = 0f;
+            return;
+        }
+
+        currentSectionProgress = sectionProfile.GetSectionProgress(normalizedTime, out SplineRideSectionProfile.RideSection section);
+        currentSection = section;
+    }
+
+    private static Vector3 GetAngularVelocityDegrees(Quaternion previous, Quaternion current, float deltaTime)
+    {
+        if (deltaTime <= 0f)
+            return Vector3.zero;
+
+        Quaternion delta = current * Quaternion.Inverse(previous);
+        if (delta.w < 0f)
+        {
+            delta.x = -delta.x;
+            delta.y = -delta.y;
+            delta.z = -delta.z;
+            delta.w = -delta.w;
+        }
+
+        delta.ToAngleAxis(out float angleDegrees, out Vector3 axis);
+        if (!float.IsFinite(angleDegrees) || axis.sqrMagnitude < 1e-6f)
+            return Vector3.zero;
+
+        if (angleDegrees > 180f)
+            angleDegrees -= 360f;
+
+        return axis.normalized * (angleDegrees / deltaTime);
     }
 
     private void OnValidate()
@@ -566,8 +780,24 @@ public class SplineRideMotionController : MonoBehaviour
         postLaunchCruiseBoost = Mathf.Max(0f, postLaunchCruiseBoost);
         postLaunchCurvaturePenaltyScale = Mathf.Clamp01(postLaunchCurvaturePenaltyScale);
         countdownBeepLeadTime = Mathf.Max(0f, countdownBeepLeadTime);
+        pitchSectionAngularVelocityMultiplier = Mathf.Max(1f, pitchSectionAngularVelocityMultiplier);
 
         if (!Application.isPlaying && applyInEditMode && enabled)
-            ApplyPose(previewNormalizedTime, 0f);
+        {
+            QueuePose(previewNormalizedTime, 0f);
+            FlushQueuedPose();
+        }
+    }
+
+    private void Reset()
+    {
+        splineContainer = GetComponent<SplineContainer>();
+        sectionProfile = GetComponent<SplineRideSectionProfile>();
+        riderRoot = transform;
+    }
+
+    private void OnDisable()
+    {
+        hasPendingPose = false;
     }
 }
